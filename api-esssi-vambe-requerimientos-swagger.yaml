@@ -1,0 +1,382 @@
+openapi: 3.0.3
+
+info:
+  title: API ESSSI Requerimientos  → Vambe
+  description: |
+    Registro de atenciones del chatbot WhatsApp (Vambe) en el sistema de
+    requerimientos de ESSSI (ch_esssi_opsi).
+
+    ## Contexto
+    El cliente interactúa con el chatbot de Vambe via WhatsApp. Para identificar el servicio él cliente debe facilitar el número o código de ID del servicio (`id_servicio`) que lo identifica en el sistema.
+    
+    Cada atención debe quedar registrada como un registro/log en la tabla de `requerimientos_clientes_registros` de ESSSI.
+
+    ## Flujo
+    1. Vambe atiende al cliente en WhatsApp e identifica el servicio
+    2. Al finalizar la conversación, Vambe llama `POST /requerimiento` con los datos necesarios
+    3. API Gateway valida la API Key
+    4. Lambda Encolador encola en SQS y responde **202 inmediatamente** de vuelta a Vambe
+    5. Lambda Consumidor llama al endpoint PHP del ONPREM
+    6. PHP cruza `id_servicio` con BD para completar datos del servicio e inserta
+    7. Si el ONPREM falla, SQS reencola automáticamente (máx. 3 reintentos)
+
+    ## Origen de los datos
+    - **Vambe envía:** todo lo generado durante la conversación
+    - **PHP completa:** datos del servicio (medidor, ruta, sucursal, localidad,
+      tarifa) cruzando por `id_servicio` en BD interna de esssi
+    - **Sistema genera:** `plazo_maximo_respuesta_requerimiento`
+    - **Constantes fijas:** `requiere_capsi=0`, `id_estado_sincronizacion_capsi=1`,
+      `utm_cc_x_map=0`, `utm_cc_y_map=0`
+
+    ## Fases
+    - **Fase 1 (actual):** consultas de estado de cuenta
+    - **Fase 2:** otros tipos de atención (reclamos, solicitudes, pagos)
+    - **Fase 3:** webhook de confirmación con `id_requerimiento` real
+
+  version: 1.1.0
+  contact:
+    name: ICICAF - Cristian Aguayo
+    email: cristian.aguayo@icicaf.cl
+
+servers:
+  - url: https://<api-gw-url>/prod
+    description: Producción (AWS API Gateway)
+  - url: https://<api-gw-url-dev>/dev
+    description: Desarrollo
+
+security:
+  - ApiKeyAuth: []
+
+paths:
+  /requerimiento:
+    post:
+      summary: Registrar atención de cliente via WhatsApp
+      description: |
+        Registra una atención del chatbot Vambe como requerimiento en
+        `requerimientos_clientes_registros` de esssi.
+
+        La respuesta es inmediata (**202 Accepted**). El INSERT en BD ocurre
+        de forma asíncrona via SQS. El campo `id_requerimiento` es siempre
+        `null` en fase 1.
+
+        ### Datos que completa el PHP automáticamente
+        El PHP usa `id_servicio` para buscar en BD interna y completar:
+        `nombre_cliente_requerimiento`, `direccion_cliente_requerimiento`,
+        `tarifa_cliente`, `numero_medidor_cliente`, `diametro_medidor_cliente`,
+        `tipo_facturacion_cliente`, `id_localidad_requerimiento`,
+        `utm_zona_cliente`, `codigo_ruta_cliente_requerimiento`,
+        `nombre_ruta_cliente_requerimiento`, `id_sucursal_ingreso_requerimiento`.
+
+        ### Fallbacks aplicados por el PHP
+        - `correo_electronico_solicitante_requerimiento`: si no se envía →
+          `"sincorreo@sincorreo.cl"`
+        - `solicitante_es_cliente_requerimiento`: si no se envía → `1`
+        - `descripcion_requerimiento`: si no se envía →
+          `"Consulta via WhatsApp Vambe"`
+      operationId: registrarAtencion
+      tags:
+        - Requerimientos
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/RequerimientoRequest'
+            examples:
+              consulta_saldo_minimo:
+                summary: Consulta saldo — campos obligatorios únicamente
+                value:
+                  id_servicio: "251013210"
+                  codigo_subclasificacion_requerimiento: 5103
+                  id_estado_requerimiento: 3
+                  id_via_ingreso_requerimiento: 22
+                  fecha_hora_ingreso_requerimiento: "2026-04-20 09:43:29"
+                  descripcion_requerimiento: "CONSULTA SALDO"
+                  fecha_hora_cierre_requerimiento: "2026-04-20 09:45:10"
+                  responsable_ingreso_requerimiento: "Vambe-WhatsApp"
+                  responsable_solucion_requerimiento: "Vambe-WhatsApp"
+                  responsable_cierre_requerimiento: "Vambe-WhatsApp"
+                  rut_responsable_ingreso_requerimiento: 16675738
+              consulta_saldo_completo:
+                summary: Consulta saldo — todos los campos
+                value:
+                  id_servicio: "251013210"
+                  codigo_subclasificacion_requerimiento: 5103
+                  id_estado_requerimiento: 3
+                  id_via_ingreso_requerimiento: 22
+                  fecha_hora_ingreso_requerimiento: "2026-04-20 09:43:29"
+                  descripcion_requerimiento: "CONSULTA SALDO"
+                  respuesta_previa_requerimiento: "Cliente solicita conocer su saldo actual"
+                  respuesta_final_requerimiento: "SE RESPONDE LA CONSULTA SALDO"
+                  fecha_hora_cierre_requerimiento: "2026-04-20 09:45:10"
+                  nombre_solicitante_requerimiento: "DAGOBERTO MOLINA PAVEZ"
+                  solicitante_es_cliente_requerimiento: 1
+                  correo_electronico_solicitante_requerimiento: "dagoberto@ejemplo.cl"
+                  numero_contacto_solicitante_requerimiento: "972155813"
+                  responsable_ingreso_requerimiento: "Vambe-WhatsApp"
+                  responsable_solucion_requerimiento: "Vambe-WhatsApp"
+                  responsable_cierre_requerimiento: "Vambe-WhatsApp"
+                  rut_responsable_ingreso_requerimiento: 16675738
+      responses:
+        '202':
+          description: |
+            Aceptado. El mensaje fue encolado y se procesará de forma asíncrona.
+            No implica que el INSERT en BD ya ocurrió.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/RequerimientoResponse202'
+              example:
+                ticket_id: "vambe-550e8400-e29b-41d4-a716-446655440000"
+                id_requerimiento: null
+                estado: "en_cola"
+        '400':
+          description: |
+            Payload inválido. Algún campo obligatorio está ausente o
+            `codigo_subclasificacion_requerimiento` no es un código válido
+            en el sistema de esssi.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+              examples:
+                campoFaltante:
+                  summary: Campo obligatorio ausente
+                  value:
+                    error: "Campo requerido ausente: id_servicio"
+                subclasificacionInvalida:
+                  summary: Código de subclasificación no válido
+                  value:
+                    error: "codigo_subclasificacion_requerimiento no válido"
+        '401':
+          description: API Key inválida, expirada o ausente en header `x-api-key`.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+              example:
+                error: "Unauthorized"
+        '404':
+          description: El `id_servicio` no existe en el sistema de esssi.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+              example:
+                error: "id_servicio no encontrado"
+        '500':
+          description: Error interno. Reintentar con backoff exponencial.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+              example:
+                error: "Internal server error"
+
+components:
+  securitySchemes:
+    ApiKeyAuth:
+      type: apiKey
+      in: header
+      name: x-api-key
+      description: API Key proporcionada por ICICAF al equipo Vambe.
+
+  schemas:
+    RequerimientoRequest:
+      type: object
+      required:
+        - id_servicio
+        - codigo_subclasificacion_requerimiento
+        - id_estado_requerimiento
+        - id_via_ingreso_requerimiento
+        - fecha_hora_ingreso_requerimiento
+        - descripcion_requerimiento
+        - fecha_hora_cierre_requerimiento
+        - responsable_ingreso_requerimiento
+        - responsable_solucion_requerimiento
+        - responsable_cierre_requerimiento
+        - rut_responsable_ingreso_requerimiento
+      properties:
+
+        # ── IDENTIFICACION ──────────────────────────────────────────
+        id_servicio:
+          type: string
+          maxLength: 20
+          description: |
+            Número de servicio del cliente. Llave principal de identificación
+            en esssi. El PHP lo usa para completar datos del servicio desde BD.
+          example: "251013210"
+
+        # ── CLASIFICACION DEL REQUERIMIENTO ─────────────────────────
+        codigo_subclasificacion_requerimiento:
+          type: integer
+          description: |
+            Código de subclasificación que identifica el tipo de atención.
+            Vambe lo determina según el flujo conversacional.
+            Fase 1: 5103 = Consulta Saldo.
+            Los códigos válidos son proporcionados por esssi al equipo Vambe
+            por cada tipo de atención habilitada.
+          example: 5103
+
+        id_estado_requerimiento:
+          type: integer
+          description: |
+            Estado final del requerimiento al momento del registro.
+            Vambe lo define según el resultado de la atención.
+            Valor esperado en fase 1: 3 = Cerrado exitosamente.
+          example: 3
+          enum: [3]
+
+        id_via_ingreso_requerimiento:
+          type: integer
+          description: |
+            ID del canal de ingreso correspondiente a Vambe-WhatsApp.
+            Este ID es asignado por esssi al insertar el canal en la tabla
+            `requerimientos_clientes_via_ingreso` (paso previo al despliegue).
+          example: 22
+
+        # ── DATOS DE LA ATENCION ─────────────────────────────────────
+        fecha_hora_ingreso_requerimiento:
+          type: string
+          format: date-time
+          description: |
+            Timestamp del inicio de la conversación WhatsApp.
+            Formato: YYYY-MM-DD HH:MM:SS
+          example: "2026-04-20 09:43:29"
+
+        descripcion_requerimiento:
+          type: string
+          description: |
+            Resumen del motivo de la atención, generado por Vambe
+            según el tipo de consulta.
+          example: "CONSULTA SALDO"
+
+        respuesta_previa_requerimiento:
+          type: string
+          nullable: true
+          description: Resumen de lo solicitado por el cliente durante la conversación.
+          example: "Cliente solicita conocer su saldo actual"
+
+        respuesta_final_requerimiento:
+          type: string
+          nullable: true
+          description: |
+            Resumen de la respuesta entregada al cliente por Vambe.
+          example: "SE RESPONDE LA CONSULTA SALDO"
+
+        fecha_hora_cierre_requerimiento:
+          type: string
+          format: date-time
+          description: |
+            Timestamp del fin de la conversación / cierre de la atención.
+            Formato: YYYY-MM-DD HH:MM:SS
+          example: "2026-04-20 09:45:10"
+
+        # ── DATOS DEL SOLICITANTE ────────────────────────────────────
+        nombre_solicitante_requerimiento:
+          type: string
+          nullable: true
+          maxLength: 200
+          description: |
+            Nombre del cliente si lo entregó durante la conversación.
+            Si no se envía, el PHP lo obtiene desde `requerimientos_clientes_contacto`
+            usando `id_servicio`.
+          example: "DAGOBERTO MOLINA PAVEZ"
+
+        solicitante_es_cliente_requerimiento:
+          type: integer
+          nullable: true
+          description: |
+            Indica si el solicitante es el titular del servicio.
+            1 = sí, 0 = no. Default aplicado por PHP: 1.
+          example: 1
+          enum: [0, 1]
+          default: 1
+
+        correo_electronico_solicitante_requerimiento:
+          type: string
+          format: email
+          nullable: true
+          maxLength: 200
+          description: |
+            Correo del cliente si lo entregó en la conversación.
+            Fallback aplicado por PHP: "sincorreo@sincorreo.cl".
+          example: "dagoberto@ejemplo.cl"
+
+        numero_contacto_solicitante_requerimiento:
+          type: string
+          nullable: true
+          maxLength: 45
+          description: |
+            Teléfono del cliente si lo entregó en la conversación.
+            Si no se envía, el PHP lo obtiene desde `requerimientos_clientes_contacto`.
+          example: "972155813"
+
+        # ── RESPONSABLES ─────────────────────────────────────────────
+        responsable_ingreso_requerimiento:
+          type: string
+          maxLength: 200
+          description: |
+            Nombre del agente o bot que registró la atención.
+            En fase 1: "Vambe-WhatsApp".
+          example: "Vambe-WhatsApp"
+
+        responsable_solucion_requerimiento:
+          type: string
+          maxLength: 200
+          description: |
+            Nombre del responsable de la solución.
+            En fase 1: mismo valor que `responsable_ingreso_requerimiento`.
+          example: "Vambe-WhatsApp"
+
+        responsable_cierre_requerimiento:
+          type: string
+          description: |
+            Nombre del responsable del cierre.
+            En fase 1: mismo valor que `responsable_ingreso_requerimiento`.
+          example: "Vambe-WhatsApp"
+
+        rut_responsable_ingreso_requerimiento:
+          type: integer
+          description: |
+            RUT (sin dígito verificador) del usuario sistema Vambe
+            registrado en esssi. Proporcionado por esssi al equipo Vambe.
+          example: 16675738
+
+    RequerimientoResponse202:
+      type: object
+      properties:
+        ticket_id:
+          type: string
+          description: |
+            Identificador único de trazabilidad generado por el sistema.
+            Formato: "vambe-{uuid}".
+          example: "vambe-550e8400-e29b-41d4-a716-446655440000"
+        id_requerimiento:
+          type: integer
+          nullable: true
+          description: |
+            ID del requerimiento en BD de esssi.
+            En fase 1 siempre es null (registro asíncrono).
+            Se habilitará en fase 3 via webhook de confirmación.
+          example: null
+        estado:
+          type: string
+          enum:
+            - en_cola
+          description: '"en_cola" confirma que el mensaje fue recibido y encolado en SQS.'
+          example: "en_cola"
+
+    ErrorResponse:
+      type: object
+      properties:
+        error:
+          type: string
+          description: Descripción del error.
+          example: "Campo requerido ausente: id_servicio"
+
+tags:
+  - name: Requerimientos
+    description: |
+      Registro de atenciones del chatbot Vambe (WhatsApp) en el sistema
+      de requerimientos de esssi. Tabla destino: `requerimientos_clientes_registros`.
